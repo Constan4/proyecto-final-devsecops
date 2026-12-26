@@ -1,0 +1,18 @@
+# Configuración de kube-prometheus-stack
+
+prometheus:
+  prometheusSpec:
+    # Para que lea también lo que hay en la carpeta monitoring/
+    serviceMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+
+# Estos componentes los gestiona AWS y no se pueden medir desde el clúster.
+# Si se dejan activos, saltan alertas falsas.
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
