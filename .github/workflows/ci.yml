@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call: # los dos CD pasan por estas comprobaciones antes de desplegar
+
+permissions:
+  contents: read
+
+jobs:
+  secretos:
+    name: Escaneo de secretos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # todo el historial, no solo el último commit
+      - name: Gitleaks
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --verbose
+
+  calidad:
+    name: Lint y formato
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
+      - name: Formato
+        run: ruff format --check .
+
+  tests:
+    name: Tests, cobertura y paquete
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: Tests con cobertura
+        run: pytest --cov=app --cov-report=term --cov-report=xml --cov-fail-under=80
+      - name: Paquete dist
+        run: python -m build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: api/coverage.xml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: api/dist/
+
+  dependencias:
+    name: Auditoría de dependencias
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: pip-audit
+        run: pip-audit -r requirements.txt
+
+  imagen:
+    name: Prueba y escaneo de la imagen
+    needs: [secretos, calidad, tests, dependencias]
+    runs-on: ubuntu-latest
+    env:
+      TRIVY: >-
+        docker run --rm
+        -v /var/run/docker.sock:/var/run/docker.sock
+        -v trivy-cache:/root/.cache
+        -v ${{ github.workspace }}:/out
+        ghcr.io/aquasecurity/trivy:0.77.0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Levantar la aplicación completa
+        run: |
+          cp .env.example .env
+          docker compose up -d --build --wait
+      - name: Probar los endpoints
+        run: |
+          curl --fail http://localhost:8080/health
+          curl --fail http://localhost:8080/users
+      - name: Informe de Trivy
+        run: >-
+          $TRIVY image --severity HIGH,CRITICAL
+          --format template --template "@/contrib/html.tpl"
+          --output /out/trivy-report.html api-devsecops:local
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trivy-report
+          path: trivy-report.html
+      - name: Parar si hay vulnerabilidades críticas con parche
+        run: $TRIVY image --severity CRITICAL --ignore-unfixed --exit-code 1 api-devsecops:local

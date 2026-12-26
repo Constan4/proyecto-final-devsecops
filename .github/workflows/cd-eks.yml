@@ -1,0 +1,66 @@
+name: CD a EKS
+
+# Se lanza a mano porque el clúster solo está encendido cuando hace falta
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-west-1
+  CLUSTER: devsecops
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Subir a ECR y desplegar en EKS
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # para pedir el rol temporal de AWS sin guardar claves
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Entrar en AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login en ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build y push
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/api-devsecops:$GITHUB_SHA"
+          docker build -t "$IMAGE" api
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Desplegar
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER"
+          kubectl config set-context --current --namespace=app
+          kubectl create secret generic db-secret --from-literal=DB_PASSWORD="$DB_PASSWORD" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create configmap db-init --from-file=db/init.sql --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create configmap nginx-conf --from-file=default.conf=nginx/nginx.conf --dry-run=client -o yaml | kubectl apply -f -
+          sed -i "s|IMAGEN_API|$IMAGE|" k8s/api.yaml
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/db deployment/api deployment/nginx --timeout=180s
+
+      - name: Validar
+        run: |
+          kubectl get pods,svc
+          kubectl wait svc/nginx --for=jsonpath='{.status.loadBalancer.ingress}' --timeout=300s
+          URL="http://$(kubectl get svc nginx -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+          echo "La aplicación está en $URL"
+          curl --fail --retry 20 --retry-delay 15 --retry-all-errors "$URL/health"
+          curl --fail "$URL/users"

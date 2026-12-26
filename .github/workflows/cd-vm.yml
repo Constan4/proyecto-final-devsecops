@@ -1,0 +1,83 @@
+name: CD a la VM
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Cada commit tiene su imagen. Para volver atrás se relanza el workflow de un commit anterior.
+  IMAGE: ghcr.io/constan4/proyecto-final-devsecops:${{ github.sha }}
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  imagen:
+    name: Subir la imagen al registry
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker build -t "$IMAGE" api
+      - run: docker push "$IMAGE"
+
+  deploy:
+    name: Desplegar en la VM
+    needs: imagen
+    if: vars.VM_HOST != '' # mientras no exista la VM, este job se salta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VM_HOST: ${{ vars.VM_HOST }}
+      VM: ubuntu@${{ vars.VM_HOST }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Preparar la conexión SSH
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$VM_SSH_KEY" | tr -d '\r' > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan "$VM_HOST" >> ~/.ssh/known_hosts
+
+      - name: Copiar los ficheros y crear el .env
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          ssh "$VM" "mkdir -p app"
+          scp -r docker-compose.yml nginx db "$VM:app/"
+          printf 'API_IMAGE=%s\nDB_PASSWORD=%s\nPORT=80\n' "$IMAGE" "$DB_PASSWORD" | ssh "$VM" "umask 077 && cat > app/.env"
+
+      - name: Arrancar la versión nueva
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | ssh "$VM" "docker login ghcr.io -u github --password-stdin"
+          ssh "$VM" "cd app && docker compose pull && docker compose up -d --no-build --wait"
+          ssh "$VM" "docker logout ghcr.io"
+
+      - name: Validar con curl
+        run: |
+          curl --fail "http://$VM_HOST/health"
+          curl --fail "http://$VM_HOST/users"
+
+      - name: Ver los logs
+        if: always()
+        run: ssh "$VM" "cd app && docker compose ps && docker compose logs --tail 30 api"
