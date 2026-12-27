@@ -36,3 +36,14 @@ def health():
 def users():
     rows = run_query("SELECT id, name FROM users ORDER BY id")
     return jsonify([{"id": r[0], "name": r[1]} for r in rows])
+
+
+@app.get("/orders")
+def orders():
+    rows = run_query(
+        "SELECT o.id, u.name, o.product, o.amount "
+        "FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.id"
+    )
+    return jsonify(
+        [{"id": r[0], "user": r[1], "product": r[2], "amount": float(r[3])} for r in rows]
+    )
